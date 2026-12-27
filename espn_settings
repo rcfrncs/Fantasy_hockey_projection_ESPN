@@ -1,0 +1,211 @@
+import json
+from collections import Counter
+
+import pandas as pd
+import requests
+
+league_id = 393734079
+season = 2027
+
+url = (
+    f"https://lm-api-reads.fantasy.espn.com/apis/v3/"
+    f"games/fhl/seasons/{season}/segments/0/"
+    f"leagues/{league_id}"
+)
+
+# --- Settings you can change ---
+GOALIE_IDS = {5}          # verify with the position counts printed below
+PLAYER_GROUP = "skaters"  # active option
+# PLAYER_GROUP = "goalies"
+# PLAYER_GROUP = "both"
+FETCH_LIMIT = 500         # ask for extra, since we filter afterward
+
+fantasy_filter = {
+    "players": {
+        "filterStatus": {"value": ["FREEAGENT", "WAIVERS"]},
+        "limit": FETCH_LIMIT,
+        "sortPercOwned": {"sortPriority": 1, "sortAsc": False},
+    }
+}
+
+headers = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/130.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://fantasy.espn.com/",
+    "X-Fantasy-Filter": json.dumps(fantasy_filter),
+}
+
+try:
+    response = requests.get(
+        url,
+        params={"view": "kona_player_info"},
+        headers=headers,
+        timeout=20,
+    )
+    response.raise_for_status()
+    data = response.json()
+except requests.RequestException as error:
+    raise SystemExit(f"Request failed: {error}")
+
+# Peek at one raw player so we can learn the structure
+print(json.dumps(data["players"][0], indent=2)[:1500])
+
+TARGET_SEASON = 2027
+SOURCE_ACTUAL = 0
+SPLIT_SEASON = 0
+
+def find_stat_block(player, season, source, split):
+    for block in player.get("stats", []):
+        if (block.get("seasonId") == season
+                and block.get("statSourceId") == source
+                and block.get("statSplitTypeId") == split):
+            return block
+    return None
+
+rows = []
+for entry in data["players"]:
+    p = entry["player"]
+    pos_id = p.get("defaultPositionId")
+    is_goalie = pos_id in GOALIE_IDS
+
+    if PLAYER_GROUP == "skaters" and is_goalie:
+        continue
+    elif PLAYER_GROUP == "goalies" and not is_goalie:
+        continue
+
+    # NEW: points per game from this season's stat block
+    block = find_stat_block(p, TARGET_SEASON, SOURCE_ACTUAL, SPLIT_SEASON)
+    stats = block.get("stats", {}) if block else {}
+    gp = stats.get("32", 0)                      # games-played statId: verify
+    total = block.get("appliedTotal", 0) if block else 0
+
+    rows.append({
+        "name": p.get("fullName"),
+        "position_id": pos_id,
+        "team_id": p.get("proTeamId"),
+        "pct_owned": p.get("ownership", {}).get("percentOwned"),
+        "status": entry.get("status"),
+        "pts_per_game": round(total / gp, 3) if gp else 0,   # NEW
+    })
+
+df = pd.DataFrame(rows)
+
+# ESPN proTeamId -> NHL API abbreviation
+ESPN_TO_NHL = {
+    1: "BOS", 2: "BUF", 3: "CGY", 4: "CHI", 5: "DET", 6: "EDM",
+    7: "CAR", 8: "LAK", 9: "DAL", 10: "MTL", 11: "NJD", 12: "NYI",
+    13: "NYR", 14: "OTT", 15: "PHI", 16: "PIT", 17: "COL", 18: "SJS",
+    19: "STL", 20: "TBL", 21: "TOR", 22: "VAN", 23: "WSH", 24: "UTA",
+    25: "ANA", 26: "FLA", 27: "NSH", 28: "WPG", 29: "CBJ", 30: "MIN",
+    37: "VGK", 124292: "SEA",
+}
+
+df["team_abbr"] = df["team_id"].map(ESPN_TO_NHL)
+
+# Loud check for anything the dictionary missed
+unmapped = df.loc[df["team_abbr"].isna(), "team_id"].value_counts(dropna=False)
+if not unmapped.empty:
+    print("UNMAPPED team_id values:\n", unmapped)
+
+games = pd.read_csv("team_games_next14.csv")
+
+df = df.merge(
+    games.rename(columns={"team": "team_abbr"}),
+    on="team_abbr",
+    how="left",
+)
+df["games_next14"] = df["games_next14"].fillna(0).astype(int)
+print("\nPosition ID counts:", Counter(df["position_id"]))
+print(df.head(11))
+
+# --- Objective 3: validate stats ---
+TARGET_SEASON = 2027   # last full season; switch to 2027 once games pile up
+SOURCE_ACTUAL = 0      # statSourceId: believed 0 = actual, 1 = projected (verify)
+SPLIT_SEASON = 0       # statSplitTypeId: believed 0 = full season (verify)
+
+# A. Scoring weights from your settings (copy headers minus the player filter)
+settings_headers = {k: v for k, v in headers.items() if k != "X-Fantasy-Filter"}
+settings = requests.get(url, params={"view": "mSettings"},
+                        headers=settings_headers, timeout=20).json()
+items = settings["settings"]["scoringSettings"]["scoringItems"]
+weights = {str(i["statId"]): i["points"] for i in items}
+print("Scoring weights (statId: points):", weights)
+
+# B. A function that finds one stat block in a player's list
+def find_stat_block(player, season, source, split):
+    for block in player.get("stats", []):
+        if (block.get("seasonId") == season
+                and block.get("statSourceId") == source
+                and block.get("statSplitTypeId") == split):
+            return block
+    return None
+
+# C. Recompute points, compare, and collect ESPN's per-game average
+checks = []
+avg_by_name = {}
+for entry in data["players"]:
+    p = entry["player"]
+    if p.get("defaultPositionId") in GOALIE_IDS:
+        continue
+    block = find_stat_block(p, TARGET_SEASON, SOURCE_ACTUAL, SPLIT_SEASON)
+    if block is None:
+        continue
+    raw = block.get("stats", {})
+    recomputed = sum(raw.get(sid, 0) * pts for sid, pts in weights.items())
+    espn_total = block.get("appliedTotal")
+    espn_avg = block.get("appliedAverage")          # NEW: league-scored pts/game
+    avg_by_name[p["fullName"]] = espn_avg           # NEW
+
+    row = {"name": p["fullName"], "espn_total": espn_total,
+           "espn_avg": espn_avg,                    # NEW
+           "recomputed": round(recomputed, 2)}
+    row["diff"] = None if espn_total is None else round(recomputed - espn_total, 2)
+    for sid in weights:
+        row[f"stat_{sid}"] = raw.get(sid)
+    checks.append(row)
+
+check_df = pd.DataFrame(checks)
+print(check_df.head(10))
+bad = check_df[check_df["diff"].abs() > 0.01]
+print(f"\n{len(check_df)} players checked, {len(bad)} mismatches")
+
+# NEW: attach points per game to the player table (0 if no stat block)
+df["pts_per_game"] = df["name"].map(avg_by_name).fillna(0).round(3)
+print("Players with no pts_per_game:", (df["pts_per_game"] == 0).sum())
+
+from datetime import date
+
+today = date.today().isoformat()
+
+df.to_csv(f"available_skaters_{today}.csv", index=False)
+check_df.to_csv(f"stat_validation_{today}.csv", index=False)
+print("Saved both CSVs in your script's folder")
+
+#data quality audit
+
+print("\n--- DATA QUALITY AUDIT ---")
+
+print(f"Available players retrieved: {len(df)}")
+print(f"Unique player names: {df['name'].nunique()}")
+print(f"Duplicate player names: {df['name'].duplicated().sum()}")
+print(f"Missing names: {df['name'].isna().sum()}")
+print(f"Missing ownership: {df['pct_owned'].isna().sum()}")
+
+print("\nPosition counts:")
+print(df["position_id"].value_counts(dropna=False))
+
+print("\nOwnership summary:")
+print(df["pct_owned"].describe())
+
+print("\nValidation coverage:")
+print(f"Players checked: {len(check_df)}")
+print(f"Missing ESPN totals: {check_df['espn_total'].isna().sum()}")
+print(f"Missing differences: {check_df['diff'].isna().sum()}")
+print(
+    "Mismatches:",
+    check_df["diff"].abs().gt(0.01).sum()
+)
