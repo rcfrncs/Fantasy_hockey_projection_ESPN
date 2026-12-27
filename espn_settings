@@ -4,7 +4,7 @@ from collections import Counter
 import pandas as pd
 import requests
 
-league_id = 393734079
+league_id = #insert league_id
 season = 2027
 
 url = (
