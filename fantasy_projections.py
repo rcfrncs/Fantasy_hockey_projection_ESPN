@@ -9,7 +9,7 @@
 import pandas as pd
 from pathlib import Path
 
-folder = Path(r"C:\Users\efran\Desktop\Data")
+folder = #insert your folder path
 schedule = pd.read_csv(folder / "team_games_next14.csv")
 players = pd.read_csv(folder / "available_skaters_2026-11-24.csv")
 
